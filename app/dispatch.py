@@ -3,7 +3,7 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import case, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -12,22 +12,44 @@ from app.errors import AppError
 from app.geo import get_geo_store
 from app.models import DispatchJob, Offer, Order, User, utcnow
 
-_assign_locks: dict[int, asyncio.Lock] = {}
+_assign_guard = threading.Lock()
 
 
-def assign_lock() -> asyncio.Lock:
-    loop = asyncio.get_running_loop()
-    lock = _assign_locks.get(id(loop))
-    if lock is None:
-        lock = asyncio.Lock()
-        _assign_locks[id(loop)] = lock
-    return lock
+class _AssignGuard:
+    async def __aenter__(self):
+        while not _assign_guard.acquire(blocking=False):
+            await asyncio.sleep(0.001)
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        _assign_guard.release()
+
+
+def assign_lock() -> _AssignGuard:
+    return _AssignGuard()
+
+
+async def release_reserved(db: AsyncSession, rider_id: str) -> None:
+    await db.execute(
+        update(User)
+        .where(User.id == rider_id, User.reserved_count > 0)
+        .values(reserved_count=User.reserved_count - 1)
+    )
 
 
 def _aware(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone.utc)
     return value
+
+
+async def _lock_row(db: AsyncSession, model, row_id: str):
+    settings = get_settings()
+    stmt = select(model).where(model.id == row_id)
+    if not settings.is_sqlite:
+        stmt = stmt.with_for_update()
+    result = await db.execute(stmt)
+    return result.scalar_one_or_none()
 
 
 async def enqueue_ready_orders(db: AsyncSession) -> None:
@@ -39,7 +61,10 @@ async def enqueue_ready_orders(db: AsyncSession) -> None:
         if pending_offer.scalar_one_or_none():
             continue
         pending_job = await db.execute(
-            select(DispatchJob).where(DispatchJob.order_id == order.id, DispatchJob.status == "PENDING")
+            select(DispatchJob).where(
+                DispatchJob.order_id == order.id,
+                DispatchJob.status.in_(["PENDING", "PROCESSING"]),
+            )
         )
         if pending_job.scalar_one_or_none():
             continue
@@ -48,22 +73,25 @@ async def enqueue_ready_orders(db: AsyncSession) -> None:
 
 
 async def expire_offers(db: AsyncSession) -> None:
-    now = utcnow()
-    result = await db.execute(select(Offer).where(Offer.status == "PENDING"))
-    expired_orders: set[str] = set()
-    for offer in result.scalars():
-        if _aware(offer.expires_at) <= now:
-            offer.status = "EXPIRED"
-            rider = await db.get(User, offer.rider_id)
-            if rider and rider.reserved_count > 0:
-                rider.reserved_count -= 1
-            expired_orders.add(offer.order_id)
-    for order_id in expired_orders:
-        db.add(DispatchJob(id=str(uuid.uuid4()), order_id=order_id, status="PENDING"))
-    if expired_orders:
-        await db.commit()
-    else:
-        await db.rollback()
+    async with assign_lock():
+        now = utcnow()
+        result = await db.execute(select(Offer).where(Offer.status == "PENDING"))
+        expired_orders: set[str] = set()
+        for offer in result.scalars():
+            if _aware(offer.expires_at) <= now:
+                expired = await db.execute(
+                    update(Offer).where(Offer.id == offer.id, Offer.status == "PENDING").values(status="EXPIRED")
+                )
+                if expired.rowcount != 1:
+                    continue
+                await release_reserved(db, offer.rider_id)
+                expired_orders.add(offer.order_id)
+        for order_id in expired_orders:
+            db.add(DispatchJob(id=str(uuid.uuid4()), order_id=order_id, status="PENDING"))
+        if expired_orders:
+            await db.commit()
+        else:
+            await db.rollback()
 
 
 async def claim_job(db: AsyncSession) -> DispatchJob | None:
@@ -73,8 +101,14 @@ async def claim_job(db: AsyncSession) -> DispatchJob | None:
     job = result.scalar_one_or_none()
     if not job:
         return None
-    job.status = "PROCESSING"
-    job.updated_at = utcnow()
+    claimed = await db.execute(
+        update(DispatchJob)
+        .where(DispatchJob.id == job.id, DispatchJob.status == "PENDING")
+        .values(status="PROCESSING", updated_at=utcnow())
+    )
+    if claimed.rowcount != 1:
+        await db.rollback()
+        return None
     await db.commit()
     await db.refresh(job)
     return job
@@ -83,7 +117,7 @@ async def claim_job(db: AsyncSession) -> DispatchJob | None:
 async def dispatch_order(db: AsyncSession, order_id: str) -> Offer | None:
     settings = get_settings()
     async with assign_lock():
-        order = await db.get(Order, order_id)
+        order = await _lock_row(db, Order, order_id)
         if not order or order.status != "READY" or order.rider_id:
             return None
         pending = await db.execute(select(Offer).where(Offer.order_id == order.id, Offer.status == "PENDING"))
@@ -107,15 +141,22 @@ async def dispatch_order(db: AsyncSession, order_id: str) -> Offer | None:
             settings.dispatch_radius_km,
             settings.location_offline_seconds,
         )
-        for point in nearby:
-            if point.rider_id in skipped_ids:
-                continue
-            rider = await db.get(User, point.rider_id)
+
+        async def offer_to(point) -> Offer | None:
+            rider = await _lock_row(db, User, point.rider_id)
             if not rider or rider.role != "rider":
-                continue
-            if rider.active_count + rider.reserved_count >= rider.capacity:
-                continue
-            rider.reserved_count += 1
+                return None
+            reserved = await db.execute(
+                update(User)
+                .where(
+                    User.id == rider.id,
+                    User.role == "rider",
+                    (User.active_count + User.reserved_count) < User.capacity,
+                )
+                .values(reserved_count=User.reserved_count + 1)
+            )
+            if reserved.rowcount != 1:
+                return None
             offer = Offer(
                 id=str(uuid.uuid4()),
                 order_id=order.id,
@@ -127,32 +168,47 @@ async def dispatch_order(db: AsyncSession, order_id: str) -> Offer | None:
             await db.commit()
             await db.refresh(offer)
             return offer
+
+        for point in nearby:
+            if point.rider_id in skipped_ids:
+                continue
+            offer = await offer_to(point)
+            if offer:
+                return offer
+        for point in nearby:
+            offer = await offer_to(point)
+            if offer:
+                return offer
         return None
 
 
 async def process_jobs_once() -> None:
+    settings = get_settings()
     async with SessionLocal() as db:
         await expire_offers(db)
     async with SessionLocal() as db:
         await enqueue_ready_orders(db)
-    async with SessionLocal() as db:
-        job = await claim_job(db)
-        if not job:
-            return
-        offer = await dispatch_order(db, job.order_id)
-        job = await db.get(DispatchJob, job.id)
-        order = await db.get(Order, job.order_id) if job else None
-        pending = None
-        if order:
-            pending_result = await db.execute(
-                select(Offer).where(Offer.order_id == order.id, Offer.status == "PENDING")
-            )
-            pending = pending_result.scalar_one_or_none()
-        if job:
-            assigned_or_closed = bool(order and (order.rider_id or order.status != "READY" or pending or offer))
-            job.status = "DONE" if assigned_or_closed else "PENDING"
-            job.updated_at = utcnow()
-            await db.commit()
+    processed = 0
+    while processed < settings.dispatch_batch_size:
+        async with SessionLocal() as db:
+            job = await claim_job(db)
+            if not job:
+                return
+            offer = await dispatch_order(db, job.order_id)
+            job = await db.get(DispatchJob, job.id)
+            order = await db.get(Order, job.order_id) if job else None
+            pending = None
+            if order:
+                pending_result = await db.execute(
+                    select(Offer).where(Offer.order_id == order.id, Offer.status == "PENDING")
+                )
+                pending = pending_result.scalar_one_or_none()
+            if job:
+                assigned_or_closed = bool(order and (order.rider_id or order.status != "READY" or pending or offer))
+                job.status = "DONE" if assigned_or_closed else "PENDING"
+                job.updated_at = utcnow()
+                await db.commit()
+        processed += 1
 
 
 async def list_offers(db: AsyncSession, rider_id: str) -> list[dict]:
@@ -172,7 +228,7 @@ async def accept_offer(db: AsyncSession, rider: User, rider_id: str, offer_id: s
     if rider.role != "admin" and rider.id != rider_id:
         raise AppError(403, "FORBIDDEN", "Riders can accept only their own offers")
     async with assign_lock():
-        offer = await db.get(Offer, offer_id)
+        offer = await _lock_row(db, Offer, offer_id)
         if not offer or offer.rider_id != rider_id:
             raise AppError(404, "OFFER_NOT_FOUND", "Offer not found")
         if offer.status == "ACCEPTED":
@@ -180,29 +236,35 @@ async def accept_offer(db: AsyncSession, rider: User, rider_id: str, offer_id: s
             return {"offer_id": offer.id, "order_id": offer.order_id, "status": order.status if order else "READY"}
         if offer.status != "PENDING" or _aware(offer.expires_at) <= utcnow():
             if offer.status == "PENDING":
-                offer.status = "EXPIRED"
-                owner = await db.get(User, offer.rider_id)
-                if owner and owner.reserved_count > 0:
-                    owner.reserved_count -= 1
-                db.add(DispatchJob(id=str(uuid.uuid4()), order_id=offer.order_id, status="PENDING"))
-                await db.commit()
+                expired = await db.execute(
+                    update(Offer).where(Offer.id == offer.id, Offer.status == "PENDING").values(status="EXPIRED")
+                )
+                if expired.rowcount == 1:
+                    await release_reserved(db, offer.rider_id)
+                    db.add(DispatchJob(id=str(uuid.uuid4()), order_id=offer.order_id, status="PENDING"))
+                    await db.commit()
             raise AppError(409, "OFFER_EXPIRED", "Offer is no longer valid")
 
-        order = await db.get(Order, offer.order_id)
+        order = await _lock_row(db, Order, offer.order_id)
         if not order or order.status != "READY":
             raise AppError(409, "ORDER_NOT_ASSIGNABLE", "Order cannot be assigned")
         if order.rider_id and order.rider_id != rider_id:
             raise AppError(409, "ORDER_ALREADY_ASSIGNED", "Order already assigned to another rider")
 
-        owner = await db.get(User, rider_id)
+        owner = await _lock_row(db, User, rider_id)
         if not owner:
             raise AppError(404, "RIDER_NOT_FOUND", "Rider not found")
         if order.rider_id != rider_id:
-            if owner.active_count >= owner.capacity:
+            taken = await db.execute(
+                update(User)
+                .where(User.id == rider_id, User.active_count < User.capacity)
+                .values(
+                    active_count=User.active_count + 1,
+                    reserved_count=case((User.reserved_count > 0, User.reserved_count - 1), else_=0),
+                )
+            )
+            if taken.rowcount != 1:
                 raise AppError(409, "CAPACITY_EXCEEDED", "Rider is at capacity")
-            if owner.reserved_count > 0:
-                owner.reserved_count -= 1
-            owner.active_count += 1
             order.rider_id = rider_id
             order.assigned_at = utcnow()
             order.updated_at = utcnow()
@@ -213,9 +275,7 @@ async def accept_offer(db: AsyncSession, rider: User, rider_id: str, offer_id: s
         )
         for other in others.scalars():
             other.status = "CANCELLED"
-            other_rider = await db.get(User, other.rider_id)
-            if other_rider and other_rider.reserved_count > 0:
-                other_rider.reserved_count -= 1
+            await release_reserved(db, other.rider_id)
 
         await db.commit()
         return {"offer_id": offer.id, "order_id": order.id, "rider_id": rider_id, "status": order.status}

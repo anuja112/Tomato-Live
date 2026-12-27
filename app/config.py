@@ -20,12 +20,13 @@ class Settings(BaseSettings):
     dispatch_radius_km: float = 10.0
     offer_ttl_seconds: int = 30
     location_offline_seconds: int = 60
-    dispatch_poll_ms: int = 200
+    dispatch_poll_ms: int = 50
     start_dispatch_worker: bool = True
     average_speed_kmh: float = 25.0
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-4o-mini"
+    dispatch_batch_size: int = 40
 
     @property
     def sqlalchemy_url(self) -> str:
