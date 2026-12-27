@@ -1,10 +1,11 @@
 import asyncio
 import logging
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -15,8 +16,12 @@ from app.models import DispatchJob, Offer, Order, User, utcnow
 
 logger = logging.getLogger("tomato.dispatch")
 ACTIVE_JOB_STATUSES = ("PENDING", "PROCESSING")
+DISPATCH_RETRY_SECONDS = 2
 
 _assign_guard = threading.Lock()
+_worker_started = False
+_worker_heartbeat_at = 0.0
+_worker_last_error: str | None = None
 
 
 class _AssignGuard:
@@ -31,6 +36,24 @@ class _AssignGuard:
 
 def assign_lock() -> _AssignGuard:
     return _AssignGuard()
+
+
+def worker_health() -> dict:
+    settings = get_settings()
+    if not settings.start_dispatch_worker:
+        return {"dispatch_worker": "disabled", "dispatch_heartbeat_age_s": None, "dispatch_last_error": None}
+    age = None if not _worker_heartbeat_at else round(time.time() - _worker_heartbeat_at, 3)
+    if not _worker_started:
+        state = "stopped"
+    elif age is not None and age > 5:
+        state = "stale"
+    else:
+        state = "running"
+    return {
+        "dispatch_worker": state,
+        "dispatch_heartbeat_age_s": age,
+        "dispatch_last_error": _worker_last_error,
+    }
 
 
 async def release_reserved(db: AsyncSession, rider_id: str) -> None:
@@ -84,7 +107,8 @@ async def ensure_dispatch_job(db: AsyncSession, order_id: str) -> DispatchJob:
     existing = await collapse_active_jobs(db, order_id)
     if existing:
         return existing
-    job = DispatchJob(id=str(uuid.uuid4()), order_id=order_id, status="PENDING")
+    now = utcnow()
+    job = DispatchJob(id=str(uuid.uuid4()), order_id=order_id, status="PENDING", created_at=now, updated_at=now)
     db.add(job)
     return job
 
@@ -136,8 +160,16 @@ async def expire_offers(db: AsyncSession) -> None:
 
 
 async def claim_job(db: AsyncSession) -> DispatchJob | None:
+    now = utcnow()
+    retry_before = now - timedelta(seconds=DISPATCH_RETRY_SECONDS)
     result = await db.execute(
-        select(DispatchJob).where(DispatchJob.status == "PENDING").order_by(DispatchJob.created_at).limit(1)
+        select(DispatchJob)
+        .where(
+            DispatchJob.status == "PENDING",
+            or_(DispatchJob.updated_at <= DispatchJob.created_at, DispatchJob.updated_at <= retry_before),
+        )
+        .order_by(DispatchJob.created_at.desc(), DispatchJob.id.desc())
+        .limit(1)
     )
     job = result.scalar_one_or_none()
     if not job:
@@ -386,11 +418,26 @@ async def accept_offer(db: AsyncSession, rider: User, rider_id: str, offer_id: s
 
 
 async def worker_loop(stop_event: threading.Event) -> None:
+    global _worker_started, _worker_heartbeat_at, _worker_last_error
     settings = get_settings()
     delay = max(settings.dispatch_poll_ms, 50) / 1000
-    while not stop_event.is_set():
-        try:
-            await process_jobs_once()
-        except Exception:
-            logger.exception("dispatch worker iteration failed")
-        await asyncio.sleep(delay)
+    last_beat_log = 0.0
+    _worker_started = True
+    _worker_heartbeat_at = time.time()
+    logger.warning("dispatch worker started")
+    try:
+        while not stop_event.is_set():
+            _worker_heartbeat_at = time.time()
+            if _worker_heartbeat_at - last_beat_log >= 10:
+                logger.warning("dispatch worker heartbeat")
+                last_beat_log = _worker_heartbeat_at
+            try:
+                await process_jobs_once()
+                _worker_last_error = None
+            except Exception as exc:
+                _worker_last_error = type(exc).__name__
+                logger.exception("dispatch worker iteration failed")
+            await asyncio.sleep(delay)
+    finally:
+        _worker_started = False
+        logger.warning("dispatch worker stopped")

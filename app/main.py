@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.db import SessionLocal, get_db, init_db
 from app.deps import get_current_user, require_roles
-from app.dispatch import accept_offer, list_offers, worker_loop
+from app.dispatch import accept_offer, list_offers, worker_health, worker_loop
 from app.errors import (
     AppError,
     app_error_handler,
@@ -77,7 +77,9 @@ async def health():
     try:
         async with SessionLocal() as db:
             await db.execute(text("SELECT 1"))
-        return {"ok": True}
+        payload = {"ok": True}
+        payload.update(worker_health())
+        return payload
     except Exception:
         return JSONResponse(status_code=503, content={"ok": False})
 
