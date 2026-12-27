@@ -1,0 +1,234 @@
+import asyncio
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import get_settings
+from app.db import SessionLocal
+from app.errors import AppError
+from app.geo import get_geo_store
+from app.models import DispatchJob, Offer, Order, User, utcnow
+
+_assign_locks: dict[int, asyncio.Lock] = {}
+
+
+def assign_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _assign_locks.get(id(loop))
+    if lock is None:
+        lock = asyncio.Lock()
+        _assign_locks[id(loop)] = lock
+    return lock
+
+
+def _aware(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+async def enqueue_ready_orders(db: AsyncSession) -> None:
+    ready = await db.execute(select(Order).where(Order.status == "READY", Order.rider_id.is_(None)))
+    for order in ready.scalars():
+        pending_offer = await db.execute(
+            select(Offer).where(Offer.order_id == order.id, Offer.status == "PENDING")
+        )
+        if pending_offer.scalar_one_or_none():
+            continue
+        pending_job = await db.execute(
+            select(DispatchJob).where(DispatchJob.order_id == order.id, DispatchJob.status == "PENDING")
+        )
+        if pending_job.scalar_one_or_none():
+            continue
+        db.add(DispatchJob(id=str(uuid.uuid4()), order_id=order.id, status="PENDING"))
+    await db.commit()
+
+
+async def expire_offers(db: AsyncSession) -> None:
+    now = utcnow()
+    result = await db.execute(select(Offer).where(Offer.status == "PENDING"))
+    expired_orders: set[str] = set()
+    for offer in result.scalars():
+        if _aware(offer.expires_at) <= now:
+            offer.status = "EXPIRED"
+            rider = await db.get(User, offer.rider_id)
+            if rider and rider.reserved_count > 0:
+                rider.reserved_count -= 1
+            expired_orders.add(offer.order_id)
+    for order_id in expired_orders:
+        db.add(DispatchJob(id=str(uuid.uuid4()), order_id=order_id, status="PENDING"))
+    if expired_orders:
+        await db.commit()
+    else:
+        await db.rollback()
+
+
+async def claim_job(db: AsyncSession) -> DispatchJob | None:
+    result = await db.execute(
+        select(DispatchJob).where(DispatchJob.status == "PENDING").order_by(DispatchJob.created_at).limit(1)
+    )
+    job = result.scalar_one_or_none()
+    if not job:
+        return None
+    job.status = "PROCESSING"
+    job.updated_at = utcnow()
+    await db.commit()
+    await db.refresh(job)
+    return job
+
+
+async def dispatch_order(db: AsyncSession, order_id: str) -> Offer | None:
+    settings = get_settings()
+    async with assign_lock():
+        order = await db.get(Order, order_id)
+        if not order or order.status != "READY" or order.rider_id:
+            return None
+        pending = await db.execute(select(Offer).where(Offer.order_id == order.id, Offer.status == "PENDING"))
+        if pending.scalar_one_or_none():
+            return None
+
+        restaurant = await db.get(User, order.restaurant_id)
+        if not restaurant or restaurant.lat is None or restaurant.lng is None:
+            return None
+
+        skipped = await db.execute(
+            select(Offer.rider_id).where(
+                Offer.order_id == order.id,
+                Offer.status.in_(["EXPIRED", "DECLINED", "CANCELLED"]),
+            )
+        )
+        skipped_ids = set(skipped.scalars())
+        nearby = await get_geo_store().nearby(
+            restaurant.lat,
+            restaurant.lng,
+            settings.dispatch_radius_km,
+            settings.location_offline_seconds,
+        )
+        for point in nearby:
+            if point.rider_id in skipped_ids:
+                continue
+            rider = await db.get(User, point.rider_id)
+            if not rider or rider.role != "rider":
+                continue
+            if rider.active_count + rider.reserved_count >= rider.capacity:
+                continue
+            rider.reserved_count += 1
+            offer = Offer(
+                id=str(uuid.uuid4()),
+                order_id=order.id,
+                rider_id=rider.id,
+                status="PENDING",
+                expires_at=utcnow() + timedelta(seconds=settings.offer_ttl_seconds),
+            )
+            db.add(offer)
+            await db.commit()
+            await db.refresh(offer)
+            return offer
+        return None
+
+
+async def process_jobs_once() -> None:
+    async with SessionLocal() as db:
+        await expire_offers(db)
+    async with SessionLocal() as db:
+        await enqueue_ready_orders(db)
+    async with SessionLocal() as db:
+        job = await claim_job(db)
+        if not job:
+            return
+        offer = await dispatch_order(db, job.order_id)
+        job = await db.get(DispatchJob, job.id)
+        order = await db.get(Order, job.order_id) if job else None
+        pending = None
+        if order:
+            pending_result = await db.execute(
+                select(Offer).where(Offer.order_id == order.id, Offer.status == "PENDING")
+            )
+            pending = pending_result.scalar_one_or_none()
+        if job:
+            assigned_or_closed = bool(order and (order.rider_id or order.status != "READY" or pending or offer))
+            job.status = "DONE" if assigned_or_closed else "PENDING"
+            job.updated_at = utcnow()
+            await db.commit()
+
+
+async def list_offers(db: AsyncSession, rider_id: str) -> list[dict]:
+    now = utcnow()
+    result = await db.execute(
+        select(Offer).where(Offer.rider_id == rider_id, Offer.status == "PENDING").order_by(Offer.created_at)
+    )
+    offers = []
+    for offer in result.scalars():
+        if _aware(offer.expires_at) <= now:
+            continue
+        offers.append({"offer_id": offer.id, "order_id": offer.order_id})
+    return offers
+
+
+async def accept_offer(db: AsyncSession, rider: User, rider_id: str, offer_id: str) -> dict:
+    if rider.role != "admin" and rider.id != rider_id:
+        raise AppError(403, "FORBIDDEN", "Riders can accept only their own offers")
+    async with assign_lock():
+        offer = await db.get(Offer, offer_id)
+        if not offer or offer.rider_id != rider_id:
+            raise AppError(404, "OFFER_NOT_FOUND", "Offer not found")
+        if offer.status == "ACCEPTED":
+            order = await db.get(Order, offer.order_id)
+            return {"offer_id": offer.id, "order_id": offer.order_id, "status": order.status if order else "READY"}
+        if offer.status != "PENDING" or _aware(offer.expires_at) <= utcnow():
+            if offer.status == "PENDING":
+                offer.status = "EXPIRED"
+                owner = await db.get(User, offer.rider_id)
+                if owner and owner.reserved_count > 0:
+                    owner.reserved_count -= 1
+                db.add(DispatchJob(id=str(uuid.uuid4()), order_id=offer.order_id, status="PENDING"))
+                await db.commit()
+            raise AppError(409, "OFFER_EXPIRED", "Offer is no longer valid")
+
+        order = await db.get(Order, offer.order_id)
+        if not order or order.status != "READY":
+            raise AppError(409, "ORDER_NOT_ASSIGNABLE", "Order cannot be assigned")
+        if order.rider_id and order.rider_id != rider_id:
+            raise AppError(409, "ORDER_ALREADY_ASSIGNED", "Order already assigned to another rider")
+
+        owner = await db.get(User, rider_id)
+        if not owner:
+            raise AppError(404, "RIDER_NOT_FOUND", "Rider not found")
+        if order.rider_id != rider_id:
+            if owner.active_count >= owner.capacity:
+                raise AppError(409, "CAPACITY_EXCEEDED", "Rider is at capacity")
+            if owner.reserved_count > 0:
+                owner.reserved_count -= 1
+            owner.active_count += 1
+            order.rider_id = rider_id
+            order.assigned_at = utcnow()
+            order.updated_at = utcnow()
+        offer.status = "ACCEPTED"
+
+        others = await db.execute(
+            select(Offer).where(Offer.order_id == order.id, Offer.status == "PENDING", Offer.id != offer.id)
+        )
+        for other in others.scalars():
+            other.status = "CANCELLED"
+            other_rider = await db.get(User, other.rider_id)
+            if other_rider and other_rider.reserved_count > 0:
+                other_rider.reserved_count -= 1
+
+        await db.commit()
+        return {"offer_id": offer.id, "order_id": order.id, "rider_id": rider_id, "status": order.status}
+
+
+async def worker_loop(stop_event: threading.Event) -> None:
+    settings = get_settings()
+    delay = max(settings.dispatch_poll_ms, 50) / 1000
+    while not stop_event.is_set():
+        try:
+            await process_jobs_once()
+        except Exception:
+            import logging
+
+            logging.getLogger("tomato.dispatch").exception("dispatch worker iteration failed")
+        await asyncio.sleep(delay)
