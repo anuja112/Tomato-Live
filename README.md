@@ -2,6 +2,8 @@
 
 Order dispatch and live tracking backend. Customers place paid orders, restaurants mark food ready, a queue worker offers the order to the nearest free rider, and customers follow the rider over SSE.
 
+Repository: [https://github.com/anuja112/Tomato-Live](https://github.com/anuja112/Tomato-Live)
+
 OpenAPI docs: [`/docs`](http://localhost:8000/docs)
 
 ## Setup
@@ -41,6 +43,13 @@ uvicorn app.main:app --reload --port 8000
 pytest -q
 ```
 
+G2 simulator, after the API is running:
+
+```bash
+python scripts/simulate.py --riders 100 --orders 200
+python scripts/simulate.py --riders 100 --orders 300 --timeout 120
+```
+
 ## Environment
 
 See [`.env.example`](.env.example).
@@ -56,6 +65,11 @@ See [`.env.example`](.env.example).
 | `LOCATION_OFFLINE_SECONDS` | Rider offline cutoff, default 60 |
 | `DISPATCH_RADIUS_KM` | Nearest-rider search radius |
 | `OPENAI_API_KEY` | Optional. Support still answers from tools if unset |
+| `ENABLE_BATCHING` | Prefer a rider who already has a nearby pickup and spare capacity |
+| `ENABLE_SURGE` | Expand search radius when READY orders exceed free rider slots |
+| `RATE_LIMIT_ENABLED` | In-process request limiting |
+| `RATE_LIMIT_PER_MINUTE` | Per-token or per-IP cap, default 3000 |
+| `DISPATCH_POLL_MS` | Worker poll interval, default 50 |
 
 ## Test logins
 
@@ -182,12 +196,12 @@ Answers use those tool results. The service does not invent a status. `GET /api/
 
 ## Deployment
 
-1. Provision PostgreSQL and Redis.
-2. Build the Docker image or deploy with [`render.yaml`](render.yaml).
-3. Set `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET`, `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, and `ENABLE_EVAL_ACTORS=true` on the evaluation deployment.
+1. Push this repository to GitHub. The public `main` branch must contain the same code you intend to evaluate.
+2. In Render, create a Blueprint from [`render.yaml`](render.yaml). That file provisions the web service, PostgreSQL, and Key Value.
+3. Set `ADMIN_PASSWORD`. `DATABASE_URL` and `REDIS_URL` are wired from the Blueprint. Keep `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` and `ENABLE_EVAL_ACTORS=true` for evaluation.
 4. Confirm `/health` and `/docs` on the public URL.
 
-The API and dispatch worker run in one process. `START_DISPATCH_WORKER=true` must stay enabled.
+The API and dispatch worker run in one process. `START_DISPATCH_WORKER=true` must stay enabled. Free Render web services sleep after idle time, so wake `/health` before an evaluation run.
 
 ## Feature status
 
@@ -200,7 +214,9 @@ The API and dispatch worker run in one process. `START_DISPATCH_WORKER=true` mus
 | M5 SSE tracking with ETA | Done |
 | M6 Signed, idempotent payment webhook | Done |
 | M7 Grounded support answers and delay classification | Done |
-| G1 / G2 / bonus features | Not implemented |
+| G1 Dispatch race tests | Done |
+| G2 Simulator, 100 riders and 200 orders | Done |
+| Bonus batching, surge, rate limiting | Done |
 
 ## AI usage log
 

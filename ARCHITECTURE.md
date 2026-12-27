@@ -51,14 +51,18 @@ flowchart LR
 
 Double assignment is prevented by:
 
-- one in-process assignment lock around offer creation and accept
+- one process-wide assignment lock around offer creation, expiry, and accept
+- PostgreSQL `SELECT FOR UPDATE` on the order, offer, and rider rows
+- atomic SQL updates for `reserved_count` and `active_count`, so a rider cannot exceed capacity
 - at most one `PENDING` offer per order
 - accept checking that `orders.rider_id` is empty
 - capacity counters: `active_count + reserved_count <= capacity`
+- batching prefers a rider who already has a nearby active pickup and spare capacity
+- surge expands the search radius when READY demand exceeds free slots on currently online riders
 
 A rider accepting after 30 seconds gets `409 OFFER_EXPIRED`. The reservation is released and a new job offers the next rider.
 
-Location writes are upserts of the latest point plus a last-seen timestamp. Dispatch ignores riders silent for 60 seconds. Redis GEO keeps ping volume off the order tables.
+Location writes go to Redis GEO plus a last-seen sorted set. The HTTP ping path does not write PostgreSQL. Dispatch ignores riders silent for 60 seconds.
 
 ## Tracking and ETA
 
@@ -67,6 +71,6 @@ SSE sends the current snapshot, then emits when status or rider coordinates chan
 ## Trade-offs
 
 - SQLite and the in-process GEO store keep local tests simple. Deployment should use PostgreSQL and Redis.
-- The assignment lock is process-local. This matches the required single deployable. Multiple API replicas would need row locks in PostgreSQL.
+- The assignment lock is process-local and is paired with PostgreSQL row locks. This matches the required single deployable.
 - SSE subscribers are served by the same process that stores order state.
 - Support can call an OpenAI-compatible model, but tool results remain the source of truth. If the model answer omits the stored status, the service falls back to a grounded template.

@@ -36,6 +36,11 @@ services:
       PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
       ENABLE_EVAL_ACTORS: "true"
       START_DISPATCH_WORKER: "true"
+      ENABLE_BATCHING: "true"
+      ENABLE_SURGE: "true"
+      RATE_LIMIT_ENABLED: "true"
+      DISPATCH_POLL_MS: "50"
+      RATE_LIMIT_PER_MINUTE: "3000"
       ADMIN_EMAIL: admin@tomato.local
       ADMIN_PASSWORD: change-me-admin
     depends_on:
