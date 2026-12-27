@@ -3,7 +3,7 @@ import json
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -242,9 +242,11 @@ async def transition_order(db: AsyncSession, user: User, order_id: str, new_stat
             raise AppError(403, "FORBIDDEN", "Only the assigned rider can deliver the order")
         order.delivered_at = utcnow()
         if order.rider_id:
-            rider = await db.get(User, order.rider_id)
-            if rider and rider.active_count > 0:
-                rider.active_count -= 1
+            await db.execute(
+                update(User)
+                .where(User.id == order.rider_id, User.active_count > 0)
+                .values(active_count=User.active_count - 1)
+            )
     elif new_status == "CANCELLED":
         allowed = user.role == "admin" or (
             user.role == "customer" and order.customer_id == user.id
@@ -265,11 +267,15 @@ async def _release_order_capacity(db: AsyncSession, order: Order) -> None:
     pending = await db.execute(select(Offer).where(Offer.order_id == order.id, Offer.status == "PENDING"))
     for offer in pending.scalars():
         offer.status = "CANCELLED"
-        rider = await db.get(User, offer.rider_id)
-        if rider and rider.reserved_count > 0:
-            rider.reserved_count -= 1
+        await db.execute(
+            update(User)
+            .where(User.id == offer.rider_id, User.reserved_count > 0)
+            .values(reserved_count=User.reserved_count - 1)
+        )
     if order.rider_id:
-        rider = await db.get(User, order.rider_id)
-        if rider and rider.active_count > 0:
-            rider.active_count -= 1
+        await db.execute(
+            update(User)
+            .where(User.id == order.rider_id, User.active_count > 0)
+            .values(active_count=User.active_count - 1)
+        )
         order.rider_id = None
