@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -61,6 +62,9 @@ app.add_exception_handler(StarletteHTTPException, http_error_handler)
 app.add_exception_handler(RequestValidationError, validation_error_handler)
 
 
+EVAL_PASSWORD_HASH = hash_password("eval-actor-unused")
+
+
 @app.get("/", include_in_schema=False)
 async def root():
     return RedirectResponse(url="/docs")
@@ -68,7 +72,12 @@ async def root():
 
 @app.get("/health")
 async def health():
-    return {"ok": True}
+    try:
+        async with SessionLocal() as db:
+            await db.execute(text("SELECT 1"))
+        return {"ok": True}
+    except Exception:
+        return JSONResponse(status_code=503, content={"ok": False})
 
 
 @app.post("/api/auth/register")
@@ -130,6 +139,8 @@ async def eval_actors(body: dict, db: AsyncSession = Depends(get_db)):
     restaurants_n = int(body.get("restaurants") or 0)
     customers_n = int(body.get("customers") or 0)
     near = body.get("near") or {}
+    if near.get("lat") is None or near.get("lng") is None:
+        raise AppError(400, "VALIDATION_ERROR", "near.lat and near.lng are required")
     lat = float(near.get("lat"))
     lng = float(near.get("lng"))
     capacity = int(body.get("rider_capacity") or 2)
@@ -140,7 +151,7 @@ async def eval_actors(body: dict, db: AsyncSession = Depends(get_db)):
         user = User(
             id=str(uuid.uuid4()),
             email=f"{role}-{uuid.uuid4()}@eval.tomato.local",
-            password_hash=hash_password(uuid.uuid4().hex),
+            password_hash=EVAL_PASSWORD_HASH,
             role=role,
             name=f"{role}-{index}",
             lat=user_lat,
