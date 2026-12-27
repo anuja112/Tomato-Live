@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -11,6 +12,9 @@ from app.db import SessionLocal
 from app.errors import AppError
 from app.geo import get_geo_store, haversine_km
 from app.models import DispatchJob, Offer, Order, User, utcnow
+
+logger = logging.getLogger("tomato.dispatch")
+ACTIVE_JOB_STATUSES = ("PENDING", "PROCESSING")
 
 _assign_guard = threading.Lock()
 
@@ -52,23 +56,60 @@ async def _lock_row(db: AsyncSession, model, row_id: str):
     return result.scalar_one_or_none()
 
 
+async def has_pending_offer(db: AsyncSession, order_id: str) -> bool:
+    result = await db.execute(
+        select(Offer.id).where(Offer.order_id == order_id, Offer.status == "PENDING").limit(1)
+    )
+    return result.scalar_one_or_none() is not None
+
+
+async def collapse_active_jobs(db: AsyncSession, order_id: str) -> DispatchJob | None:
+    result = await db.execute(
+        select(DispatchJob)
+        .where(DispatchJob.order_id == order_id, DispatchJob.status.in_(ACTIVE_JOB_STATUSES))
+        .order_by(DispatchJob.created_at, DispatchJob.id)
+    )
+    jobs = list(result.scalars())
+    if not jobs:
+        return None
+    keeper = jobs[0]
+    now = utcnow()
+    for extra in jobs[1:]:
+        extra.status = "DONE"
+        extra.updated_at = now
+    return keeper
+
+
+async def ensure_dispatch_job(db: AsyncSession, order_id: str) -> DispatchJob:
+    existing = await collapse_active_jobs(db, order_id)
+    if existing:
+        return existing
+    job = DispatchJob(id=str(uuid.uuid4()), order_id=order_id, status="PENDING")
+    db.add(job)
+    return job
+
+
+async def recover_stale_jobs(db: AsyncSession) -> None:
+    settings = get_settings()
+    cutoff = utcnow() - timedelta(seconds=max(settings.dispatch_stale_seconds, 1))
+    await db.execute(
+        update(DispatchJob)
+        .where(DispatchJob.status == "PROCESSING", DispatchJob.updated_at <= cutoff)
+        .values(status="PENDING", updated_at=utcnow())
+    )
+    await db.commit()
+
+
 async def enqueue_ready_orders(db: AsyncSession) -> None:
     ready = await db.execute(select(Order).where(Order.status == "READY", Order.rider_id.is_(None)))
     for order in ready.scalars():
-        pending_offer = await db.execute(
-            select(Offer).where(Offer.order_id == order.id, Offer.status == "PENDING")
-        )
-        if pending_offer.scalar_one_or_none():
-            continue
-        pending_job = await db.execute(
-            select(DispatchJob).where(
-                DispatchJob.order_id == order.id,
-                DispatchJob.status.in_(["PENDING", "PROCESSING"]),
-            )
-        )
-        if pending_job.scalar_one_or_none():
-            continue
-        db.add(DispatchJob(id=str(uuid.uuid4()), order_id=order.id, status="PENDING"))
+        try:
+            if await has_pending_offer(db, order.id):
+                await collapse_active_jobs(db, order.id)
+                continue
+            await ensure_dispatch_job(db, order.id)
+        except Exception:
+            logger.exception("failed to enqueue dispatch job for order %s", order.id)
     await db.commit()
 
 
@@ -87,7 +128,7 @@ async def expire_offers(db: AsyncSession) -> None:
                 await release_reserved(db, offer.rider_id)
                 expired_orders.add(offer.order_id)
         for order_id in expired_orders:
-            db.add(DispatchJob(id=str(uuid.uuid4()), order_id=order_id, status="PENDING"))
+            await ensure_dispatch_job(db, order_id)
         if expired_orders:
             await db.commit()
         else:
@@ -157,8 +198,7 @@ async def dispatch_order(db: AsyncSession, order_id: str) -> Offer | None:
         order = await _lock_row(db, Order, order_id)
         if not order or order.status != "READY" or order.rider_id:
             return None
-        pending = await db.execute(select(Offer).where(Offer.order_id == order.id, Offer.status == "PENDING"))
-        if pending.scalar_one_or_none():
+        if await has_pending_offer(db, order.id):
             return None
 
         restaurant = await db.get(User, order.restaurant_id)
@@ -222,32 +262,56 @@ async def dispatch_order(db: AsyncSession, order_id: str) -> Offer | None:
         return None
 
 
+async def _requeue_job(job_id: str) -> None:
+    async with SessionLocal() as db:
+        await db.execute(
+            update(DispatchJob)
+            .where(DispatchJob.id == job_id, DispatchJob.status == "PROCESSING")
+            .values(status="PENDING", updated_at=utcnow())
+        )
+        await db.commit()
+
+
 async def process_jobs_once() -> None:
     settings = get_settings()
-    async with SessionLocal() as db:
-        await expire_offers(db)
-    async with SessionLocal() as db:
-        await enqueue_ready_orders(db)
+    for step_name, step in (
+        ("recover_stale_jobs", recover_stale_jobs),
+        ("expire_offers", expire_offers),
+        ("enqueue_ready_orders", enqueue_ready_orders),
+    ):
+        try:
+            async with SessionLocal() as db:
+                await step(db)
+        except Exception:
+            logger.exception("dispatch worker step failed: %s", step_name)
     processed = 0
     while processed < settings.dispatch_batch_size:
-        async with SessionLocal() as db:
-            job = await claim_job(db)
-            if not job:
-                return
-            offer = await dispatch_order(db, job.order_id)
-            job = await db.get(DispatchJob, job.id)
-            order = await db.get(Order, job.order_id) if job else None
-            pending = None
-            if order:
-                pending_result = await db.execute(
-                    select(Offer).where(Offer.order_id == order.id, Offer.status == "PENDING")
-                )
-                pending = pending_result.scalar_one_or_none()
-            if job:
-                assigned_or_closed = bool(order and (order.rider_id or order.status != "READY" or pending or offer))
-                job.status = "DONE" if assigned_or_closed else "PENDING"
-                job.updated_at = utcnow()
-                await db.commit()
+        job_id = None
+        try:
+            async with SessionLocal() as db:
+                job = await claim_job(db)
+                if not job:
+                    return
+                job_id = job.id
+                offer = await dispatch_order(db, job.order_id)
+                job = await db.get(DispatchJob, job.id)
+                order = await db.get(Order, job.order_id) if job else None
+                pending = await has_pending_offer(db, order.id) if order else False
+                if job:
+                    if order is None:
+                        job.status = "DONE"
+                    else:
+                        assigned_or_closed = bool(order.rider_id or order.status != "READY" or pending or offer)
+                        job.status = "DONE" if assigned_or_closed else "PENDING"
+                    job.updated_at = utcnow()
+                    await db.commit()
+        except Exception:
+            logger.exception("dispatch worker failed while processing job %s", job_id)
+            if job_id:
+                try:
+                    await _requeue_job(job_id)
+                except Exception:
+                    logger.exception("failed to requeue dispatch job %s", job_id)
         processed += 1
 
 
@@ -281,7 +345,7 @@ async def accept_offer(db: AsyncSession, rider: User, rider_id: str, offer_id: s
                 )
                 if expired.rowcount == 1:
                     await release_reserved(db, offer.rider_id)
-                    db.add(DispatchJob(id=str(uuid.uuid4()), order_id=offer.order_id, status="PENDING"))
+                    await ensure_dispatch_job(db, offer.order_id)
                     await db.commit()
             raise AppError(409, "OFFER_EXPIRED", "Offer is no longer valid")
 
@@ -328,7 +392,5 @@ async def worker_loop(stop_event: threading.Event) -> None:
         try:
             await process_jobs_once()
         except Exception:
-            import logging
-
-            logging.getLogger("tomato.dispatch").exception("dispatch worker iteration failed")
+            logger.exception("dispatch worker iteration failed")
         await asyncio.sleep(delay)

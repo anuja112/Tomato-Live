@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     offer_ttl_seconds: int = 30
     location_offline_seconds: int = 60
     dispatch_poll_ms: int = 50
+    dispatch_stale_seconds: int = 20
     start_dispatch_worker: bool = True
     average_speed_kmh: float = 25.0
     openai_api_key: str = ""

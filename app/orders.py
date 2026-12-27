@@ -7,8 +7,9 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.dispatch import ensure_dispatch_job
 from app.errors import AppError
-from app.models import DispatchJob, IdempotencyRecord, Offer, Order, User, utcnow
+from app.models import IdempotencyRecord, Offer, Order, User, utcnow
 
 LEGAL = {
     "PLACED": {"ACCEPTED", "CANCELLED"},
@@ -230,7 +231,7 @@ async def transition_order(db: AsyncSession, user: User, order_id: str, new_stat
         if user.role not in {"restaurant", "admin"} or (user.role == "restaurant" and order.restaurant_id != user.id):
             raise AppError(403, "FORBIDDEN", "Only the restaurant can mark the order ready")
         order.ready_at = utcnow()
-        db.add(DispatchJob(id=str(uuid.uuid4()), order_id=order.id, status="PENDING"))
+        await ensure_dispatch_job(db, order.id)
     elif new_status == "PICKED_UP":
         if user.role not in {"rider", "admin"} or (user.role == "rider" and order.rider_id != user.id):
             raise AppError(403, "FORBIDDEN", "Only the assigned rider can pick up the order")
