@@ -260,9 +260,6 @@ async def rider_location(
     lat_f, lng_f = float(lat), float(lng)
     if not (-90 <= lat_f <= 90 and -180 <= lng_f <= 180):
         raise AppError(400, "VALIDATION_ERROR", "Invalid coordinates")
-    rider.lat = lat_f
-    rider.lng = lng_f
-    await db.commit()
     await get_geo_store().ping(rider_id, lat_f, lng_f)
     return {"rider_id": rider_id, "lat": lat_f, "lng": lng_f, "online": True}
 

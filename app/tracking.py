@@ -61,7 +61,7 @@ async def track_order_stream(order_id: str) -> StreamingResponse:
             if current["status"] in {"DELIVERED", "CANCELLED"}:
                 yield sse_pack("status", current, event_id)
                 return
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.5)
 
     return StreamingResponse(
         events(),

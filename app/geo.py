@@ -91,15 +91,20 @@ class RedisGeoStore:
             withdist=True,
             sort="ASC",
         )
+        if not rows:
+            return []
         now = time.time()
-        found: list[RiderPoint] = []
+        pipe = self._redis.pipeline()
         for row in rows:
+            pipe.zscore(SEEN_KEY, row[0])
+        seen_values = await pipe.execute()
+        found: list[RiderPoint] = []
+        for row, seen in zip(rows, seen_values):
+            if seen is None or now - float(seen) > online_seconds:
+                continue
             rider_id = row[0]
             distance = float(row[1])
             coord = row[2]
-            seen = await self._redis.zscore(SEEN_KEY, rider_id)
-            if seen is None or now - float(seen) > online_seconds:
-                continue
             found.append(RiderPoint(rider_id, float(coord[1]), float(coord[0]), float(seen), distance))
         return found
 
