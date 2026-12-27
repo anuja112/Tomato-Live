@@ -3,6 +3,7 @@ import hmac
 import json
 import time
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -91,7 +92,11 @@ async def process_webhook(db: AsyncSession, raw_body: bytes) -> dict:
     if order.payment_status != "SUCCEEDED":
         order.payment_status = "SUCCEEDED"
         order.updated_at = utcnow()
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        return {"received": True, "duplicate": True, "order_id": str(order_id)}
     return {
         "received": True,
         "duplicate": False,
