@@ -22,6 +22,7 @@ from app.geo import get_geo_store, reset_geo_store
 from app.models import User
 from app.orders import create_order, get_visible_order, order_to_dict, transition_order
 from app.payments import process_webhook, verify_webhook
+from app.ratelimit import rate_limit_middleware
 from app.security import create_token, hash_password, verify_password
 from app.seed import seed_admin
 from app.support import ask, list_delays
@@ -60,6 +61,7 @@ app = FastAPI(
 app.add_exception_handler(AppError, app_error_handler)
 app.add_exception_handler(StarletteHTTPException, http_error_handler)
 app.add_exception_handler(RequestValidationError, validation_error_handler)
+app.middleware("http")(rate_limit_middleware)
 
 
 EVAL_PASSWORD_HASH = hash_password("eval-actor-unused")

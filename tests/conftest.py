@@ -17,6 +17,9 @@ os.environ["LOCATION_OFFLINE_SECONDS"] = "60"
 os.environ["ADMIN_EMAIL"] = "admin@tomato.local"
 os.environ["ADMIN_PASSWORD"] = "admin-pass-1"
 os.environ["OPENAI_API_KEY"] = ""
+os.environ["RATE_LIMIT_ENABLED"] = "false"
+os.environ["ENABLE_BATCHING"] = "true"
+os.environ["ENABLE_SURGE"] = "true"
 
 import hashlib
 import hmac

@@ -3,13 +3,13 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import case, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.db import SessionLocal
 from app.errors import AppError
-from app.geo import get_geo_store
+from app.geo import get_geo_store, haversine_km
 from app.models import DispatchJob, Offer, Order, User, utcnow
 
 _assign_guard = threading.Lock()
@@ -114,6 +114,43 @@ async def claim_job(db: AsyncSession) -> DispatchJob | None:
     return job
 
 
+async def _search_radius(db: AsyncSession) -> float:
+    settings = get_settings()
+    radius = settings.dispatch_radius_km
+    if not settings.enable_surge:
+        return radius
+    ready_count = await db.scalar(
+        select(func.count()).select_from(Order).where(Order.status == "READY", Order.rider_id.is_(None))
+    )
+    riders = await db.execute(select(User).where(User.role == "rider"))
+    store = get_geo_store()
+    free_slots = 0
+    for rider in riders.scalars():
+        if not await store.is_online(rider.id, settings.location_offline_seconds):
+            continue
+        free_slots += max(rider.capacity - rider.active_count - rider.reserved_count, 0)
+    if ready_count and ready_count / max(free_slots, 1) >= settings.surge_ratio:
+        return radius * settings.surge_radius_multiplier
+    return radius
+
+
+async def _batch_rider_ids(db: AsyncSession, restaurant: User) -> set[str]:
+    settings = get_settings()
+    if not settings.enable_batching or restaurant.lat is None or restaurant.lng is None:
+        return set()
+    active = await db.execute(
+        select(Order).where(Order.rider_id.is_not(None), Order.status.in_(["READY", "PICKED_UP"]))
+    )
+    preferred: set[str] = set()
+    for order in active.scalars():
+        other = await db.get(User, order.restaurant_id)
+        if not other or other.lat is None or other.lng is None or not order.rider_id:
+            continue
+        if haversine_km(restaurant.lat, restaurant.lng, other.lat, other.lng) <= settings.batch_max_pickup_km:
+            preferred.add(order.rider_id)
+    return preferred
+
+
 async def dispatch_order(db: AsyncSession, order_id: str) -> Offer | None:
     settings = get_settings()
     async with assign_lock():
@@ -135,12 +172,15 @@ async def dispatch_order(db: AsyncSession, order_id: str) -> Offer | None:
             )
         )
         skipped_ids = set(skipped.scalars())
+        radius = await _search_radius(db)
         nearby = await get_geo_store().nearby(
             restaurant.lat,
             restaurant.lng,
-            settings.dispatch_radius_km,
+            radius,
             settings.location_offline_seconds,
         )
+        preferred = await _batch_rider_ids(db, restaurant)
+        nearby.sort(key=lambda point: (0 if point.rider_id in preferred else 1, point.distance_km))
 
         async def offer_to(point) -> Offer | None:
             rider = await _lock_row(db, User, point.rider_id)

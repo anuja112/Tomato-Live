@@ -26,6 +26,13 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-4o-mini"
+    enable_batching: bool = True
+    batch_max_pickup_km: float = 1.0
+    enable_surge: bool = True
+    surge_ratio: float = 1.0
+    surge_radius_multiplier: float = 2.0
+    rate_limit_enabled: bool = True
+    rate_limit_per_minute: int = 3000
     dispatch_batch_size: int = 40
 
     @property
